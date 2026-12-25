@@ -23,4 +23,8 @@ module.exports = {
     password: process.env.DB_PASSWORD || '',
     name: process.env.DB_NAME || 'orders_db',
   },
+  otel: {
+    sdkDisabled: process.env.OTEL_SDK_DISABLED === 'true',
+    serviceName: process.env.OTEL_SERVICE_NAME || 'order-subscriber',
+  },
 };

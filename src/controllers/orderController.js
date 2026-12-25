@@ -1,6 +1,20 @@
 const { sequelize } = require('../models');
 const config = require('../config');
 const logger = require('../services/logger');
+const { trace } = require('@opentelemetry/api');
+const { withSpan } = require('../services/telemetry');
+const { safeError } = require('../services/logSafe');
+
+// Sets only defined attributes; tracing must never break order processing.
+const setSpanAttributes = (span, attrs) => {
+  try {
+    Object.entries(attrs).forEach(([key, value]) => {
+      if (value !== undefined && value !== null) span.setAttribute(key, value);
+    });
+  } catch (_) {
+    // ignore
+  }
+};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -149,52 +163,75 @@ const processOrder = async (orderData) => {
     throw new Error(`Incoming orderId [${orderId}] is required and must be a positive bigint.`);
   }
 
-  const existingOrder = await findExistingOrder(sourceOrderId);
+  const itemCount = Array.isArray(items) ? items.length : undefined;
+  const processSpan = trace.getActiveSpan();
+  setSpanAttributes(processSpan, {
+    'order.id': sourceOrderId,
+    'order.item_count': itemCount,
+    'order.total_amount': typeof totalAmount === 'number' || typeof totalAmount === 'string' ? totalAmount : undefined,
+  });
+
+  const existingOrder = await withSpan('order.idempotency_check', {}, async () => {
+    const found = await findExistingOrder(sourceOrderId);
+    setSpanAttributes(trace.getActiveSpan(), { 'order.duplicate': Boolean(found) });
+    return found;
+  });
   if (existingOrder) {
+    setSpanAttributes(processSpan, { 'order.outcome': 'duplicate_skipped' });
     logger.warn(`Order with source_order_id [${sourceOrderId}] already exists as id [${existingOrder.id}]. Skipping processing.`);
     return;
   }
 
-  const transaction = await sequelize.transaction();
+  await withSpan(
+    'order.db.transaction',
+    { 'db.system': 'postgresql', ...(itemCount !== undefined ? { 'order.item_count': itemCount } : {}) },
+    async () => {
+      const txSpan = trace.getActiveSpan();
+      const transaction = await sequelize.transaction();
 
-  try {
-    const customerRecord = await getOrInsertCustomer(customer, transaction);
+      try {
+        const customerRecord = await getOrInsertCustomer(customer, transaction);
 
-    const orderRecord = await createOrder(
-      {
-        sourceOrderId,
-        timestamp,
-        totalAmount,
-        customerId: customerRecord.id,
-      },
-      transaction
-    );
+        const orderRecord = await createOrder(
+          {
+            sourceOrderId,
+            timestamp,
+            totalAmount,
+            customerId: customerRecord.id,
+          },
+          transaction
+        );
 
-    if (!orderRecord) {
-      await transaction.rollback();
-      logger.warn(`Order with source_order_id [${sourceOrderId}] already exists. Skipping processing.`);
-      return;
+        if (!orderRecord) {
+          await transaction.rollback();
+          setSpanAttributes(txSpan, { 'order.outcome': 'rolled_back' });
+          setSpanAttributes(processSpan, { 'order.outcome': 'duplicate_skipped' });
+          logger.warn(`Order with source_order_id [${sourceOrderId}] already exists. Skipping processing.`);
+          return;
+        }
+
+        await createShippingAddress(shippingAddress, orderRecord.id, transaction);
+        await createOrderItems(items, orderRecord.id, transaction);
+
+        if (config.processingDelayMs > 0) {
+          logger.info(`Holding transaction open for ${config.processingDelayMs}ms for order [${orderRecord.id}].`);
+          await sleep(config.processingDelayMs);
+        }
+
+        await transaction.commit();
+        setSpanAttributes(txSpan, { 'order.outcome': 'persisted' });
+        logger.info(`Successfully processed and persisted order [${orderLogId}].`);
+      } catch (error) {
+        await transaction.rollback();
+        setSpanAttributes(txSpan, { 'order.outcome': 'rolled_back' });
+        logger.error(
+          `Failed to process order [${orderLogId}]. Rolling back transaction.`,
+          safeError(error, { orderId: orderLogId, itemCount, totalAmount })
+        );
+        throw error;
+      }
     }
-
-    await createShippingAddress(shippingAddress, orderRecord.id, transaction);
-    await createOrderItems(items, orderRecord.id, transaction);
-
-    if (config.processingDelayMs > 0) {
-      logger.info(`Holding transaction open for ${config.processingDelayMs}ms for order [${orderRecord.id}].`);
-      await sleep(config.processingDelayMs);
-    }
-
-    await transaction.commit();
-    logger.info(`Successfully processed and persisted order [${orderLogId}].`);
-  } catch (error) {
-    await transaction.rollback();
-    logger.error(`Failed to process order [${orderLogId}]. Rolling back transaction.`, {
-      error: error.message,
-      stack: error.stack,
-      orderData,
-    });
-    throw error;
-  }
+  );
 };
 
 module.exports = { processOrder };
