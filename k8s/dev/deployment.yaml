@@ -16,6 +16,29 @@ spec:
         app: order-subscriber
     spec:
       terminationGracePeriodSeconds: 60 # Allow time for graceful shutdown and message flushing
+      initContainers:
+        # Native sidecar (restartPolicy: Always): starts before the app and stays running
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.141.0
+          restartPolicy: Always
+          args: ["--config=/etc/otelcol/config.yaml"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "256Mi"
+          envFrom:
+            - configMapRef:
+                name: order-subscriber-config
+          volumeMounts:
+            - name: otel-collector-config
+              mountPath: /etc/otelcol
+      volumes:
+        - name: otel-collector-config
+          configMap:
+            name: order-subscriber-otel-collector-config
       containers:
         - name: order-subscriber
           # The image will be updated by the Cloud Build pipeline
@@ -33,3 +56,19 @@ spec:
                 name: order-subscriber-config
             - secretRef:
                 name: order-subscriber-secret
+          env:
+            - name: K8S_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: K8S_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: K8S_NAMESPACE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # Must come after the K8S_* entries so $(VAR) references expand
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "deployment.environment=dev,k8s.pod.name=$(K8S_POD_NAME),k8s.node.name=$(K8S_NODE_NAME),k8s.namespace.name=$(K8S_NAMESPACE_NAME)"
